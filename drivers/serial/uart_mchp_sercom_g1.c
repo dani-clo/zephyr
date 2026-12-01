@@ -597,16 +597,25 @@ static bool uart_is_tx_ready(sercom_registers_t *regs, bool is_clock_external)
  *
  * This function transmits a character via the specified UART instance.
  *
- * @param regs Pointer to the sercom_registers_t structure.
- * @param is_clock_external Boolean to indicate external or internal clock
+ * @param dev Device structure.
  * @param data The character to transmit.
  */
-static inline void uart_tx_char(sercom_registers_t *regs, bool is_clock_external,
-				unsigned char data)
+static inline void uart_tx_char(const struct device *dev, unsigned char data)
 {
-	sercom_usart_registers_t *usart = UART_GET_BASE_ADDR(regs, is_clock_external);
+	const uart_mchp_dev_cfg_t *const cfg = dev->config;
+	sercom_usart_registers_t *usart = UART_GET_BASE_ADDR(cfg->regs, cfg->is_clock_external);
+	unsigned int key = irq_lock();
+
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+	uart_mchp_dev_data_t *const dev_data = dev->data;
+
+	/* A new byte invalidates completion of the previous transmission. */
+	dev_data->is_tx_completed_cache = false;
+	usart->SERCOM_INTFLAG = SERCOM_USART_INTFLAG_TXC_Msk;
+#endif
 
 	usart->SERCOM_DATA = data;
+	irq_unlock(key);
 }
 
 /**
@@ -858,6 +867,7 @@ static void uart_enable_err_interrupt(sercom_registers_t *regs, bool is_clock_ex
 	}
 }
 
+#ifdef CONFIG_UART_MCHP_ASYNC
 /**
  * @brief Clear all UART interrupts.
  *
@@ -875,7 +885,6 @@ static void uart_clear_interrupts(sercom_registers_t *regs, bool is_clock_extern
 				 SERCOM_USART_INTFLAG_TXC_Msk);
 }
 
-#ifdef CONFIG_UART_MCHP_ASYNC
 /**
  * @brief Get the UART DATA register address.
  *
@@ -1193,6 +1202,11 @@ static int uart_mchp_init(const struct device *dev)
 	}
 	dev_data->config_cache.baudrate = cfg->baudrate;
 
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+	/* No data has been queued since initialization. */
+	dev_data->is_tx_completed_cache = true;
+#endif
+
 #if defined(CONFIG_UART_INTERRUPT_DRIVEN) || defined(CONFIG_UART_MCHP_ASYNC)
 	cfg->irq_config_func(dev);
 #endif /* CONFIG_UART_INTERRUPT_DRIVEN || CONFIG_UART_MCHP_ASYNC */
@@ -1358,7 +1372,7 @@ static void uart_mchp_poll_out(const struct device *dev, unsigned char data)
 	}
 
 	/* send a character */
-	uart_tx_char(regs, is_clock_external, data);
+	uart_tx_char(dev, data);
 }
 
 /**
@@ -1440,8 +1454,7 @@ static int uart_mchp_fifo_fill(const struct device *dev, const uint8_t *tx_data,
 	int retval = 0;
 
 	if ((uart_is_tx_ready(regs, is_clock_external) == true) && (len >= 1)) {
-		uart_tx_char(regs, is_clock_external,
-			     tx_data[0]); /* Transmit the first character */
+		uart_tx_char(dev, tx_data[0]); /* Transmit the first character */
 		retval = 1;
 	}
 
@@ -1653,16 +1666,23 @@ static void uart_mchp_irq_update(const struct device *dev)
 	/* Clear sticky interrupts */
 	const uart_mchp_dev_cfg_t *const cfg = dev->config;
 	uart_mchp_dev_data_t *const dev_data = dev->data;
-	sercom_registers_t *regs = cfg->regs;
-	bool is_clock_external = cfg->is_clock_external;
+	sercom_usart_registers_t *usart = UART_GET_BASE_ADDR(cfg->regs, cfg->is_clock_external);
+	uint32_t flags = usart->SERCOM_INTFLAG;
 
 	/*
-	 * Cache the TXC flag, and use this cached value to clear the interrupt
-	 * if we do not use the cached value, there is a chance TXC will set
-	 * after caching...this will cause TXC to never be cached.
+	 * Only acknowledge flags observed in this snapshot: TXC may become set
+	 * between reading INTFLAG and acknowledging it. Keep completion latched
+	 * across RX interrupts until another byte is written.
 	 */
-	dev_data->is_tx_completed_cache = uart_is_tx_complete(regs, is_clock_external);
-	uart_clear_interrupts(regs, is_clock_external);
+	if ((flags & SERCOM_USART_INTFLAG_TXC_Msk) != 0U) {
+		dev_data->is_tx_completed_cache = true;
+	}
+
+	usart->SERCOM_INTFLAG = flags & (SERCOM_USART_INTFLAG_ERROR_Msk |
+				       SERCOM_USART_INTFLAG_RXBRK_Msk |
+				       SERCOM_USART_INTFLAG_CTSIC_Msk |
+				       SERCOM_USART_INTFLAG_RXS_Msk |
+				       SERCOM_USART_INTFLAG_TXC_Msk);
 }
 
 /**
